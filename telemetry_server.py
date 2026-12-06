@@ -7,10 +7,12 @@ Description:
     resource usage, and recent scanner IP audit logs.
 """
 
+import argparse
+import copy
 import json
-import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
 import logging
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [Metrics] %(message)s")
 
@@ -25,46 +27,54 @@ METRICS = {
     "recent_incidents": [
         {"ip": "198.51.100.24", "port": 54212, "target": 2222, "tarpit_duration_sec": 420, "tool": "ZGrab 2.0"},
         {"ip": "203.0.113.88", "port": 49154, "target": 2222, "tarpit_duration_sec": 180, "tool": "Nmap NSE Script"},
-        {"ip": "192.0.2.71", "port": 61201, "target": 8080, "tarpit_duration_sec": 650, "tool": "Masscan SYN probe"}
-    ]
+        {"ip": "192.0.2.71", "port": 61201, "target": 8080, "tarpit_duration_sec": 650, "tool": "Masscan SYN probe"},
+    ],
 }
 
 
 class MetricsHandler(BaseHTTPRequestHandler):
-    def _set_headers(self, status=200):
+    def _send_json(self, status: int, payload: dict):
+        body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/health":
-            self._set_headers(200)
-            self.wfile.write(json.dumps({"status": "healthy"}).encode("utf-8"))
-        elif self.path in ["/api/metrics", "/metrics"]:
-            self._set_headers(200)
-            data = dict(METRICS)
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self._send_json(200, {"status": "healthy"})
+        elif path in ("/api/metrics", "/metrics"):
+            data = copy.deepcopy(METRICS)
             data["uptime_seconds"] = int(time.time() - METRICS["uptime_start"])
-            self.wfile.write(json.dumps(data, indent=2).encode("utf-8"))
+            self._send_json(200, data)
         else:
-            self._set_headers(404)
-            self.wfile.write(json.dumps({"error": "Endpoint not found. Use /api/metrics"}).encode("utf-8"))
+            self._send_json(404, {"error": "Endpoint not found. Use /api/metrics"})
 
     def log_message(self, format, *args):
         # Override to suppress default noisy stdout
         pass
 
 
-def run_metrics_server(port: int = 9090):
-    server = HTTPServer(("0.0.0.0", port), MetricsHandler)
-    logging.info(f"📊 Aegis-Trap Telemetry REST API serving on http://0.0.0.0:{port}/api/metrics")
+def run_metrics_server(host: str = "0.0.0.0", port: int = 9090):
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port}")
+    server = ThreadingHTTPServer((host, port), MetricsHandler)
+    logging.info(f"Aegis-Trap Telemetry REST API serving on http://{host}:{port}/api/metrics")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        logging.info("🛑 Metrics server shutdown.")
+        logging.info("Metrics server shutdown.")
     finally:
         server.server_close()
 
 
 if __name__ == "__main__":
-    run_metrics_server()
+    parser = argparse.ArgumentParser(description="Aegis-Trap Telemetry Server")
+    parser.add_argument("--host", default="0.0.0.0", help="Host IP to bind (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=9090, help="Port to serve telemetry (default: 9090)")
+    args = parser.parse_args()
+    run_metrics_server(host=args.host, port=args.port)

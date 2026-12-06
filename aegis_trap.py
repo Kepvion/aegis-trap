@@ -2,31 +2,40 @@
 Aegis-Trap: Lightweight Concurrency-Based Network Tarpit & Scanner Slowdown
 Author: Priyanka Kumari (Kepvion)
 Description:
-    A high-concurrency low-overhead TCP socket honeypot designed to detect 
+    A high-concurrency low-overhead TCP socket honeypot designed to detect
     and stall automated reconnaissance scanners (e.g., Shodan, Nmap, ZGrab, Masscan).
-    When an unauthorized client connects, the tarpit holds the TCP socket open 
+    When an unauthorized client connects, the tarpit holds the TCP socket open
     and drips minimal data at delayed intervals, exhausting the attacker's connection pool.
 """
 
+import argparse
+import logging
 import socket
 import threading
-import time
-import logging
-import argparse
-from datetime import datetime
 
-# Setup structured logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
     handlers=[
         logging.StreamHandler(),
-        logging.FileHandler("aegis_tarpit.log", encoding="utf-8")
-    ]
+        logging.FileHandler("aegis_tarpit.log", encoding="utf-8"),
+    ],
 )
 
+
 class AegisTarpit:
-    def __init__(self, host: str = "0.0.0.0", port: int = 2222, delay: float = 8.0, banner: str = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1\r\n"):
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 2222,
+        delay: float = 8.0,
+        banner: str = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1\r\n",
+    ):
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Port must be between 1 and 65535, got {port}")
+        if delay <= 0:
+            raise ValueError(f"Delay must be greater than 0, got {delay}")
+
         self.host = host
         self.port = port
         self.delay = delay
@@ -35,81 +44,103 @@ class AegisTarpit:
         self.server_socket = None
         self.active_connections = 0
         self.lock = threading.Lock()
+        self._stop_event = threading.Event()
 
     def handle_client(self, client_sock: socket.socket, client_addr: tuple):
         """
         Handles an incoming connection by logging the metadata and trapping the client
-        in an asynchronous slow-drip delay loop to exhaust scanner connection slots.
+        in a slow-drip delay loop to exhaust scanner connection slots.
         """
         ip, port = client_addr
         with self.lock:
             self.active_connections += 1
             current_active = self.active_connections
 
-        logging.warning(f"🚨 [TRAP TRIGGERED] Scanner detected from {ip}:{port} | Active Trapped: {current_active}")
+        logging.warning(
+            f"[TRAP TRIGGERED] Scanner detected from {ip}:{port} | Active Trapped: {current_active}"
+        )
 
         try:
-            # Set keepalive and initial timeout
             client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            
+
             # Send initial decoy banner slowly (1 byte at a time)
-            for byte in self.banner:
-                client_sock.send(byte.encode("utf-8"))
-                time.sleep(1.0)
+            for byte in self.banner.encode("utf-8"):
+                if self._stop_event.wait(timeout=1.0):
+                    return
+                client_sock.sendall(bytes([byte]))
 
             # Enter endless slow-response tarpit loop
-            # Drips 1 fake byte every `self.delay` seconds until the client terminates
             counter = 0
-            while self.is_running:
-                time.sleep(self.delay)
-                # Drip a single byte of random garbage or newline to keep TCP socket active
-                client_sock.send(b"\x00")
+            while not self._stop_event.wait(timeout=self.delay):
+                client_sock.sendall(b"\x00")
                 counter += 1
                 if counter % 5 == 0:
-                    logging.info(f"⏳ Tarpit holding {ip}:{port} open for {counter * self.delay:.1f}s")
+                    logging.info(
+                        f"Tarpit holding {ip}:{port} open for {counter * self.delay:.1f}s"
+                    )
 
-        except (socket.error, BrokenPipeError, ConnectionResetError):
-            logging.info(f"🔌 Connection closed by attacker: {ip}:{port}")
+        except (socket.error, BrokenPipeError, ConnectionResetError, OSError):
+            logging.info(f"Connection closed by attacker: {ip}:{port}")
         except Exception as e:
-            logging.error(f"⚠️ Error handling client {ip}:{port}: {e}")
+            logging.error(f"Error handling client {ip}:{port}: {e}")
         finally:
-            client_sock.close()
+            try:
+                client_sock.close()
+            except OSError:
+                pass
             with self.lock:
                 self.active_connections -= 1
-            logging.info(f"Released connection from {ip}:{port}. Remaining active: {self.active_connections}")
+                remaining = self.active_connections
+            logging.info(f"Released connection from {ip}:{port}. Remaining active: {remaining}")
 
     def start(self):
         """Starts the multi-threaded tarpit listener."""
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        
+        self.server_socket.settimeout(1.0)
+        self._stop_event.clear()
+
         try:
             self.server_socket.bind((self.host, self.port))
             self.server_socket.listen(128)
             self.is_running = True
-            logging.info(f"🛡️ Aegis-Trap active and listening on {self.host}:{self.port} (Tarpit delay: {self.delay}s)...")
+            logging.info(
+                f"Aegis-Trap active and listening on {self.host}:{self.port} (Tarpit delay: {self.delay}s)..."
+            )
 
             while self.is_running:
-                client_sock, client_addr = self.server_socket.accept()
+                try:
+                    client_sock, client_addr = self.server_socket.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
                 thread = threading.Thread(
                     target=self.handle_client,
                     args=(client_sock, client_addr),
                     name=f"Trap-{client_addr[0]}:{client_addr[1]}",
-                    daemon=True
+                    daemon=True,
                 )
                 thread.start()
 
         except KeyboardInterrupt:
-            logging.info("🛑 Stopping Aegis-Trap listener...")
+            logging.info("Stopping Aegis-Trap listener...")
         finally:
             self.stop()
 
     def stop(self):
         """Cleans up sockets on shutdown."""
         self.is_running = False
+        self._stop_event.set()
         if self.server_socket:
-            self.server_socket.close()
+            try:
+                self.server_socket.close()
+            except OSError:
+                pass
+            self.server_socket = None
         logging.info("Aegis-Trap shutdown complete.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Aegis-Trap: Concurrency-Based Network Tarpit")

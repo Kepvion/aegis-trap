@@ -1,3 +1,4 @@
+import asyncio
 import json
 import socket
 import threading
@@ -81,6 +82,40 @@ class AegisTrapTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class AsyncAegisTrapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_tarpit_banner_trickle_and_max_connections(self):
+        tarpit = AsyncAegisTarpit(
+            host="127.0.0.1",
+            port=2222,
+            delay=0.05,
+            banner="HI\n",
+            max_connections=1,
+        )
+        tarpit.server = await asyncio.start_server(tarpit.handle_client, tarpit.host, 0)
+        port = tarpit.server.sockets[0].getsockname()[1]
+
+        try:
+            reader1, writer1 = await asyncio.open_connection("127.0.0.1", port)
+            first_byte = await asyncio.wait_for(reader1.readexactly(1), timeout=2.0)
+            self.assertEqual(first_byte, b"H")
+            self.assertEqual(tarpit.total_trapped_count, 1)
+            self.assertEqual(len(tarpit.active_connections), 1)
+
+            # Second connection exceeds max_connections=1 and should be closed promptly
+            reader2, writer2 = await asyncio.open_connection("127.0.0.1", port)
+            extra = await asyncio.wait_for(reader2.read(16), timeout=2.0)
+            self.assertEqual(extra, b"")
+            writer2.close()
+            await writer2.wait_closed()
+            self.assertEqual(tarpit.total_trapped_count, 1)
+
+            writer1.close()
+            await writer1.wait_closed()
+            await asyncio.sleep(0.05)
+        finally:
+            await tarpit.stop()
 
 
 if __name__ == "__main__":

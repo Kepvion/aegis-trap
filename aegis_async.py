@@ -117,6 +117,16 @@ class AsyncAegisTarpit:
             await self._close_writer(writer)
             logger.info(f"Released {conn_key}. Remaining active trapped: {len(self.active_connections)}")
 
+    async def stop(self):
+        """Gracefully stops the async TCP server listener."""
+        if self.server:
+            self.server.close()
+            try:
+                await self.server.wait_closed()
+            except Exception:
+                pass
+            self.server = None
+
     async def run(self):
         """Starts the asynchronous TCP server listener."""
         self.server = await asyncio.start_server(
@@ -128,8 +138,13 @@ class AsyncAegisTarpit:
         addrs = ", ".join(str(sock.getsockname()) for sock in self.server.sockets)
         logger.info(f"Aegis-Trap Async active and listening on {addrs} (Tarpit delay: {self.delay}s)...")
 
-        async with self.server:
-            await self.server.serve_forever()
+        try:
+            async with self.server:
+                await self.server.serve_forever()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self.stop()
 
 
 if __name__ == "__main__":
@@ -137,9 +152,20 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="0.0.0.0", help="Host IP to bind listener (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=2222, help="Port to trap (default: 2222)")
     parser.add_argument("--delay", type=float, default=6.0, help="Seconds between sent bytes (default: 6.0)")
+    parser.add_argument(
+        "--max-connections",
+        type=int,
+        default=20000,
+        help="Maximum simultaneous trapped connections (default: 20000)",
+    )
     args = parser.parse_args()
 
-    tarpit = AsyncAegisTarpit(host=args.host, port=args.port, delay=args.delay)
+    tarpit = AsyncAegisTarpit(
+        host=args.host,
+        port=args.port,
+        delay=args.delay,
+        max_connections=args.max_connections,
+    )
     try:
         asyncio.run(tarpit.run())
     except KeyboardInterrupt:

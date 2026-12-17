@@ -26,6 +26,10 @@ class AegisTrapTests(unittest.TestCase):
             AegisTarpit(port=70000)
         with self.assertRaises(ValueError):
             AegisTarpit(delay=0)
+        with self.assertRaises(ValueError):
+            AegisTarpit(max_connections=0)
+        with self.assertRaises(ValueError):
+            AegisTarpit(max_connections=-5)
 
         with self.assertRaises(ValueError):
             AsyncAegisTarpit(port=0)
@@ -56,6 +60,44 @@ class AegisTrapTests(unittest.TestCase):
         thread.join(timeout=2.5)
         self.assertTrue(connected)
         self.assertFalse(trap.is_running)
+
+    def test_tarpit_enforces_max_connections(self):
+        port = _free_port()
+        trap = AegisTarpit(
+            host="127.0.0.1",
+            port=port,
+            delay=0.2,
+            banner="HI\n",
+            max_connections=1,
+        )
+        thread = threading.Thread(target=trap.start, daemon=True)
+        thread.start()
+
+        client1 = None
+        try:
+            for _ in range(30):
+                try:
+                    client1 = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                    break
+                except OSError:
+                    threading.Event().wait(0.05)
+
+            self.assertIsNotNone(client1)
+            for _ in range(20):
+                if trap.active_connections == 1:
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(trap.active_connections, 1)
+
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0) as client2:
+                extra = client2.recv(16)
+                self.assertEqual(extra, b"")
+            self.assertEqual(trap.active_connections, 1)
+        finally:
+            if client1 is not None:
+                client1.close()
+            trap.stop()
+            thread.join(timeout=2.5)
 
     def test_telemetry_server_endpoints_and_headers(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)

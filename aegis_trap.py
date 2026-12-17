@@ -27,31 +27,59 @@ class AegisTarpit:
         port: int = 2222,
         delay: float = 8.0,
         banner: str = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1\r\n",
+        max_connections: int = 500,
     ):
         if not (1 <= port <= 65535):
             raise ValueError(f"Port must be between 1 and 65535, got {port}")
         if delay <= 0:
             raise ValueError(f"Delay must be greater than 0, got {delay}")
+        if max_connections <= 0:
+            raise ValueError(f"max_connections must be greater than 0, got {max_connections}")
 
         self.host = host
         self.port = port
         self.delay = delay
         self.banner = banner
+        self.max_connections = max_connections
         self.is_running = False
         self.server_socket = None
         self.active_connections = 0
         self.lock = threading.Lock()
         self._stop_event = threading.Event()
 
-    def handle_client(self, client_sock: socket.socket, client_addr: tuple):
+    def _try_reserve_slot(self) -> int:
+        """Atomically reserves an active connection slot, returning new count or 0 if full."""
+        with self.lock:
+            if self.active_connections >= self.max_connections:
+                return 0
+            self.active_connections += 1
+            return self.active_connections
+
+    def handle_client(
+        self,
+        client_sock: socket.socket,
+        client_addr: tuple,
+        _slot_reserved: bool = False,
+    ):
         """
         Handles an incoming connection by logging the metadata and trapping the client
         in a slow-drip delay loop to exhaust scanner connection slots.
         """
         ip, port = client_addr
-        with self.lock:
-            self.active_connections += 1
-            current_active = self.active_connections
+        if _slot_reserved:
+            with self.lock:
+                current_active = self.active_connections
+        else:
+            current_active = self._try_reserve_slot()
+            if current_active == 0:
+                logging.warning(
+                    f"Max connection limit ({self.max_connections}) reached; closing {ip}:{port}"
+                )
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                return
 
         logging.warning(
             f"[TRAP TRIGGERED] Scanner detected from {ip}:{port} | Active Trapped: {current_active}"
@@ -113,13 +141,31 @@ class AegisTarpit:
                 except OSError:
                     break
 
+                if not self._try_reserve_slot():
+                    logging.warning(
+                        f"Max connection limit ({self.max_connections}) reached; dropping {client_addr[0]}:{client_addr[1]}"
+                    )
+                    try:
+                        client_sock.close()
+                    except OSError:
+                        pass
+                    continue
+
                 thread = threading.Thread(
                     target=self.handle_client,
-                    args=(client_sock, client_addr),
+                    args=(client_sock, client_addr, True),
                     name=f"Trap-{client_addr[0]}:{client_addr[1]}",
                     daemon=True,
                 )
-                thread.start()
+                try:
+                    thread.start()
+                except RuntimeError:
+                    with self.lock:
+                        self.active_connections -= 1
+                    try:
+                        client_sock.close()
+                    except OSError:
+                        pass
 
         except KeyboardInterrupt:
             logging.info("Stopping Aegis-Trap listener...")
@@ -144,7 +190,18 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="0.0.0.0", help="Host IP to bind listener (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=2222, help="Port to trap (default: 2222)")
     parser.add_argument("--delay", type=float, default=5.0, help="Seconds between sent bytes (default: 5.0)")
+    parser.add_argument(
+        "--max-connections",
+        type=int,
+        default=500,
+        help="Maximum concurrent trapped client sockets (default: 500)",
+    )
     args = parser.parse_args()
 
-    tarpit = AegisTarpit(host=args.host, port=args.port, delay=args.delay)
+    tarpit = AegisTarpit(
+        host=args.host,
+        port=args.port,
+        delay=args.delay,
+        max_connections=args.max_connections,
+    )
     tarpit.start()

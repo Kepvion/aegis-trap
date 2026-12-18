@@ -13,6 +13,7 @@ import json
 import logging
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [Metrics] %(message)s")
 
@@ -32,6 +33,28 @@ METRICS = {
 }
 
 
+def build_metrics_payload(metrics_provider: Optional[Callable[[], dict]] = None) -> dict:
+    """Builds a telemetry payload snapshot merged with an optional live metrics provider."""
+    data = copy.deepcopy(METRICS)
+    if metrics_provider is not None:
+        overrides = metrics_provider()
+        if isinstance(overrides, dict):
+            data.update(overrides)
+    data["uptime_seconds"] = max(0, int(time.time() - data["uptime_start"]))
+    return data
+
+
+class MetricsServer(ThreadingHTTPServer):
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        metrics_provider: Optional[Callable[[], dict]] = None,
+    ):
+        self.metrics_provider = metrics_provider
+        super().__init__(server_address, RequestHandlerClass)
+
+
 class MetricsHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload, indent=2).encode("utf-8")
@@ -48,9 +71,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send_json(200, {"status": "healthy"})
         elif path in ("/api/metrics", "/metrics"):
-            data = copy.deepcopy(METRICS)
-            data["uptime_seconds"] = int(time.time() - METRICS["uptime_start"])
-            self._send_json(200, data)
+            provider = getattr(self.server, "metrics_provider", None)
+            self._send_json(200, build_metrics_payload(provider))
         else:
             self._send_json(404, {"error": "Endpoint not found. Use /api/metrics"})
 
@@ -59,10 +81,14 @@ class MetricsHandler(BaseHTTPRequestHandler):
         pass
 
 
-def run_metrics_server(host: str = "0.0.0.0", port: int = 9090):
+def run_metrics_server(
+    host: str = "0.0.0.0",
+    port: int = 9090,
+    metrics_provider: Optional[Callable[[], dict]] = None,
+):
     if not (1 <= port <= 65535):
         raise ValueError(f"Port must be between 1 and 65535, got {port}")
-    server = ThreadingHTTPServer((host, port), MetricsHandler)
+    server = MetricsServer((host, port), MetricsHandler, metrics_provider=metrics_provider)
     logging.info(f"Aegis-Trap Telemetry REST API serving on http://{host}:{port}/api/metrics")
     try:
         server.serve_forever()

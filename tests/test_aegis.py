@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 
 from aegis_async import AsyncAegisTarpit
 from aegis_trap import AegisTarpit
-from telemetry_server import MetricsHandler
+from telemetry_server import MetricsHandler, MetricsServer
 
 
 def _free_port() -> int:
@@ -121,6 +121,36 @@ class AegisTrapTests(unittest.TestCase):
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/missing", timeout=2.0)
             self.assertEqual(ctx.exception.code, 404)
             ctx.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_metrics_server_supports_live_metrics_provider(self):
+        state = {"active": 3, "total": 19}
+        server = MetricsServer(
+            ("127.0.0.1", 0),
+            MetricsHandler,
+            metrics_provider=lambda: {
+                "active_tarpitted_connections": state["active"],
+                "total_scanners_trapped": state["total"],
+            },
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2.0) as res:
+                self.assertEqual(res.status, 200)
+                payload = json.loads(res.read().decode("utf-8"))
+                self.assertEqual(payload["active_tarpitted_connections"], 3)
+                self.assertEqual(payload["total_scanners_trapped"], 19)
+                self.assertGreaterEqual(payload["uptime_seconds"], 0)
+
+            state["active"] = 5
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=2.0) as res:
+                payload = json.loads(res.read().decode("utf-8"))
+                self.assertEqual(payload["active_tarpitted_connections"], 5)
         finally:
             server.shutdown()
             server.server_close()
